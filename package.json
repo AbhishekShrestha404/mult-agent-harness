@@ -1,0 +1,12 @@
+{
+  "name": "fullstack-agent-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "start": "node --experimental-strip-types src/cli.ts",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "benchmark": "node --experimental-strip-types benchmark/compare.ts"
+  }
+}

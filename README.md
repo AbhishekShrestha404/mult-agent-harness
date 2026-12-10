@@ -1,15 +1,15 @@
-# Full-stack Agent Harness — v0.1
+# Full-stack Agent Harness
 
 A small, provider-configurable CLI for greenfield full-stack web apps. The harness itself contains no restaurant-specific business logic. A restaurant menu manager is a suggested first application, not a prebuilt app.
 
 ## Workflow
 
-1. Planner turns the request into a JSON plan with tasks, stack and acceptance criteria.
-2. The user approves the plan (unless `--yes` is explicitly supplied).
-3. Developer uses a bounded read/list/write/install/check tool loop to build the project.
-4. The harness independently installs dependencies and executes `npm run test`, `npm run build` and `npm run smoke` inside Docker.
-5. Reviewer inspects code and actual command output. Failed checks override a positive review.
-6. Feedback is sent to the Developer, for at most three total implementation rounds. Unresolved issues produce `needs-attention`, not success.
+1. Planner creates a structured backlog with task IDs, descriptions, dependencies, acceptance criteria, assigned role and priority.
+2. The scheduler selects the highest priority ready task after its dependencies complete. Structured plans run without routine approval. Legacy string-task plans retain their approval step.
+3. Developer works on one task at a time using bounded read/list/write tools. Related operations can be batched in one model response.
+4. When a test script exists, the harness installs dependencies and runs that task's tests in Docker. An unchanged dependency manifest reuses a successful install. Reviewer checks the task's acceptance criteria and actual results. Failed tasks receive correction attempts, then bounded automatic replanning.
+5. Successfully reviewed tasks receive a local Git commit and unblock dependents. After all tasks complete, the harness validates required files and runs install, test, build and smoke checks in Docker, followed by a final review.
+6. Completed and unresolved task states, checks, token use and reported cost appear in the final report.
 
 Each role has an independent system prompt. Agents share the generated workspace, but not their complete conversation histories. The orchestration logic is deterministic TypeScript, not another LLM. A single model may serve all roles or each role can use a separate model on the same API endpoint.
 
@@ -27,7 +27,49 @@ export LLM_API_KEY='your-api-key'
 export LLM_MODEL='your-model-id'
 ```
 
-The URLs and values above are placeholders: replace them with your provider's actual settings. Optional `PLANNER_MODEL`, `DEVELOPER_MODEL`, `REVIEWER_MODEL` override the shared model. Do not commit keys. Alternatively copy `.env.example` to `.env`, fill it in, and use `node --env-file=.env --experimental-strip-types src/cli.ts` instead of `npm start --`.
+The URLs and values above are placeholders: replace them with your provider's actual settings. Do not commit keys. Alternatively copy `.env.example` to `.env`, fill it in, and use `node --env-file=.env --experimental-strip-types src/cli.ts` instead of `npm start --`.
+
+### Model configuration
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `LLM_BASE_URL` | Chat Completions API base URL | Required |
+| `LLM_API_KEY` | API key | Required |
+| `LLM_MODEL` | Shared primary model | Required unless every role has an override |
+| `PLANNER_MODEL`, `DEVELOPER_MODEL`, `REVIEWER_MODEL` | Primary model for one role | `LLM_MODEL` |
+| `PLANNER_FALLBACK_MODELS`, `DEVELOPER_FALLBACK_MODELS`, `REVIEWER_FALLBACK_MODELS` | Comma-separated fallback model IDs for one role, in order | None |
+| `LLM_TIMEOUT_SECONDS` | Timeout for each model request | `300` |
+| `LLM_MAX_RETRY_ATTEMPTS` | Attempts per model, including the initial request | `3` |
+| `LLM_CONNECTION_TIMEOUT_SECONDS` | Time allowed to establish a response | `30` |
+| `LLM_FIRST_TOKEN_TIMEOUT_SECONDS` | Time for the first streaming chunk | `90` |
+| `LLM_MAX_OUTPUT_TOKENS` | Maximum generated tokens per response | Provider default |
+| `LLM_REASONING_EFFORT` | Optional `none`, `minimal`, `low`, `medium`, or `high` | Omitted |
+| `LLM_STREAM` | Request Chat Completions streaming | `false` |
+| `LLM_MIN_REQUEST_INTERVAL_MS` | Minimum spacing between HTTP attempts | `0` |
+| `LLM_FREE_ONLY` | Require OpenRouter and explicit `:free` primary/fallback IDs | `false` |
+
+Every global `LLM_*` request setting above can be overridden per role with `PLANNER_`, `DEVELOPER_`, or `REVIEWER_` in place of `LLM_`. For example, `DEVELOPER_MAX_OUTPUT_TOKENS` and `REVIEWER_TIMEOUT_SECONDS`. The complete list is in `.env.example`. Optional output and reasoning parameters are dropped and retried once if a provider reports them unsupported. Streaming falls back to JSON parsing when a compatible endpoint returns JSON.
+
+For a reproducible free-model restaurant validation, use [validation/README.md](validation/README.md). Its launcher reads the key from `.env`, pins `:free` model IDs, enforces `LLM_FREE_ONLY=true`, and supplies the restaurant PRD. No paid fallback is configured.
+
+| Budget | Meaning | Default |
+| --- | --- | --- |
+| `HARNESS_MAX_DURATION_SECONDS` | Cumulative active execution time across resumes | Unlimited |
+| `HARNESS_MAX_LLM_REQUESTS` | Actual HTTP attempts, including retries (one call for mock models) | Unlimited |
+| `HARNESS_MAX_TOKENS` | Reported token usage | Unlimited |
+| `HARNESS_MAX_COST_USD` | Reported API cost | Unlimited |
+| `HARNESS_MAX_AGENT_ITERATIONS` | Global role iteration limit | Developer/reviewer `28`, planner `3` |
+| `PLANNER_MAX_ITERATIONS`, `DEVELOPER_MAX_ITERATIONS`, `REVIEWER_MAX_ITERATIONS` | Per-role iteration limits | Global setting |
+| `TASK_MAX_ATTEMPTS` | Development/review attempts per task | `3` |
+| `TASK_MAX_REPLANS` | Automatic backlog replans | `2` |
+
+Budget use is saved with the checkpoint. Increase a limit before resuming a run that exhausted it. Token and cost limits depend on provider usage metadata; an unreported cost cannot enforce the cost limit.
+
+Timeouts, network errors, HTTP 408/429/5xx, and empty responses retry with exponential delays of 1, 2, then 4 seconds (capped at 30 seconds). HTTP `Retry-After` on 429/503 extends that delay. Two consecutive timeouts stop attempts on an unhealthy model and use an explicitly configured fallback if present. HTTP 400/401/402/403 and other non-retryable responses fail immediately, including provider errors embedded in an HTTP 200 response. There is no automatic paid-model fallback. A failed run can be resumed after fixing credentials, payment or provider availability.
+
+The 300-second timeout is **per HTTP attempt**, not per agent action or run. Previous elapsed times above 300 seconds could include a second attempt and backoff. The connection and overall deadlines now use wall-clock timers and abort the request; streaming also has a first-chunk deadline. A provider that ignores abort cannot extend the harness wait beyond a deadline.
+
+For OpenRouter, `openrouter/free` can select different underlying models between calls. The event log records both the requested model and the model reported in each response. Set explicit model IDs for stable selection; use explicit `:free` IDs if you want to remain on free models. Check your provider's model names and pricing before adding fallbacks.
 
 ## First run
 
@@ -38,16 +80,35 @@ npm start -- \
   --allow-network
 ```
 
-Approve the plan when prompted. Use an empty directory for each run. `--allow-network` explicitly permits dependency installation with internet access; the normal test/build/smoke commands still have no network. For this version, dependency installation is a required verification check, so omitting the flag prevents a successful run. `--yes` bypasses interactive plan approval; not recommended for initial experiments.
+Structured task plans run autonomously. Legacy plans containing string tasks still prompt for approval; `--yes` bypasses that legacy prompt. Use an empty directory for each new run. `--allow-network` explicitly permits dependency installation with internet access; the normal test/build/smoke commands still have no network. Dependency installation is a required final verification check, so omitting the flag prevents a successful run.
 
-The generated app is saved in the workspace. Read its generated README and review the source before running it on your host. The harness does not deploy the app or start an externally exposed service. It writes `runs/<uuid>/events.jsonl` and `result.json` outside the app folder.
+The generated app is saved in the workspace. Read its generated README and review the source before running it on your host. The harness does not deploy the app or start an externally exposed service. It writes `runs/<uuid>/events.jsonl`, `checkpoint.json`, `backlog.json`, and, after completion, `result.json` and `report.json` outside the app folder. An interrupted structured run also writes a partial `report.json`. The report includes total and per-agent model duration, LLM attempts, reported tokens and cost, retries, model failures, task status, validation results and unresolved issues. The startup event records effective model names and settings without the API key. Task events show status and completed count; a console heartbeat shows the active model and elapsed time every 15 seconds. Private reasoning is never printed. Provider cost metadata may be absent.
+
+## Resume an interrupted run
+
+Find the run ID in the printed `Run logs` path, then run:
+
+```sh
+npm start -- --resume <run-id>
+```
+
+Use `--yes` on resume only if a legacy plan is awaiting approval and you intend to approve it. Resume reads the original requirement, workspace path, network permission, plan, backlog, task stage, completed checks and agent messages from `checkpoint.json`. It does not require an empty workspace or replay completed tasks. Keep the generated workspace and run directory together. A command interrupted while executing a tool or check may run that operation again; file writes use the same content and are safe to repeat. Git commits are idempotent when there are no new changes. Keep run logs private because checkpoints contain prompts and generated code.
+
+### Task states and Git checkpoints
+
+The backlog uses `pending`, `ready`, `in_progress`, `testing`, `in_review`, `completed`, `failed` and `blocked`. Tasks run sequentially; the scheduler is a separate deterministic function so a future executor can select multiple ready tasks. A completed dependency unlocks its dependents. A failed or blocked task triggers replanning, which may add prerequisite tasks but must retain completed tasks. Replanning and correction have fixed limits; unresolved work is reported as `needs-attention`.
+
+Git commits are made inside the generated workspace after each approved task, with hooks and signing disabled. The harness excludes common dependency, build and secret paths from staging. The final report contains commit IDs. Git must be available on the host. Git checkpoints record successful task states; they do not replace `checkpoint.json` for resuming an active task.
 
 ## Source layout
 
-- `src/cli.ts`: command line, plan approval, event logging
-- `src/harness.ts`: agent loop, tool dispatch, correction loop, verification gates
+- `src/cli.ts`: command line, task progress, reports and event logging
+- `src/harness.ts`: task execution, agent loops, correction and verification gates
+- `src/tasks.ts`: backlog validation, dependency scheduler and Git checkpoints
 - `src/prompts.ts`: role-specific instructions
 - `src/model.ts`: configurable model API adapter
+- `src/checkpoint.ts`: durable execution state
+- `benchmark/compare.ts`: mocked sequential-versus-batched benchmark
 - `src/workspace.ts`: workspace-scoped file tools
 - `src/runner.ts`: restricted Docker command execution
 - `src/types.ts`: message and tool contracts
@@ -55,13 +116,26 @@ The generated app is saved in the workspace. Read its generated README and revie
 
 ## Boundaries and limitations
 
-- Only fresh Node/npm projects are supported in v0.1; React/Vite/Express/SQLite is the proposed default, not mandatory. PostgreSQL, multi-container applications and other runtimes need additional execution support.
+- Only fresh Node/npm projects are supported; React/Vite/Express/SQLite is the proposed default, not mandatory. PostgreSQL, multi-container applications and other runtimes need additional execution support.
 - The model can read/write only the generated workspace using scoped tools; the Reviewer cannot write or execute commands. Docker receives only the generated workspace mount, not the host home, Docker socket or LLM keys. Test/build/smoke execute application-provided npm scripts, so those scripts are untrusted code. Docker isolation is defense in depth, not a hardened hostile-code sandbox. Use a disposable VM for untrusted requirements/dependencies. Network-enabled installation allows dependencies to contact external hosts; `--ignore-scripts` limits lifecycle scripts but does not eliminate supply-chain risk. Do not mount or place secrets in the generated workspace.
-- Step and round limits bound model calls (up to 171 in the worst case), but no token/currency budget, context compaction or rate-limit retry is implemented. Start with a small feature and monitor provider spend.
+- Recent action summaries and bounded tool output reduce repeated context. The initial requirement and plan remain in the agent context, and full state remains in the checkpoint. Summaries may omit details of older actions; the agent can reread files when needed.
+- Token and currency budgets use provider reports and may lag until a request completes. Set a provider-side spend cap for strict billing control.
 - The tests and smoke script are generated by the agent, so a passing test does not guarantee correctness. The reviewer is an additional check, not a substitute for human review.
-- No Git integration, parallel agents, resume/recovery, database-backed state, visual browser QA, deployment or dashboard yet.
-- Validation in the creation environment: seven automated harness tests passed with mocked model and runner; CLI help works. No live model API or Docker integration test was possible in that environment. The generated restaurant application has not yet been built.
+- Task assignment supports developer implementation and reviewer-only inspection tasks. Task-level tests run when the workspace already has a test script; final test/build/smoke checks run after the backlog completes. Planner tasks and parallel execution are not supported yet.
+- No database-backed state, visual browser QA, deployment or dashboard yet.
+- Automated tests use mock models, HTTP responses and runners. A live model API and Docker run are not part of the test suite.
+
+## Reproducible benchmark
+
+Run `node --experimental-strip-types benchmark/compare.ts`. Both strategies perform the same four file writes with a mocked model that waits 5 ms and reports 100 tokens and $0.001 per request. One measured run:
+
+| Strategy | Duration | LLM requests | Avg. request latency | Tokens | Tool operations | Retries | Fallbacks | Reported cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sequential | 48 ms | 7 | 6 ms | 700 | 4 | 0 | 0 | $0.007 |
+| Batched | 28 ms | 4 | 6 ms | 400 | 4 | 0 | 0 | $0.004 |
+
+The mock holds provider latency and work constant; measured duration varies by machine. Real token use and cost depend on model output, and batching can produce larger individual responses.
 
 ## Next milestone
 
-Run one live vertical slice and measure: successful file generation, actual test/build/smoke results, correctness of persisted menu records, review feedback, correction attempts, and provider cost. Then add Git checkpoints, run recovery, a separate QA agent and Playwright screenshot testing before expanding to the full restaurant system.
+Run one live vertical slice and measure task sizing, dependency ordering, useful task tests, correction attempts, Git checkpoints, resume behavior and provider cost. Then consider parallel task execution, a separate QA agent and Playwright screenshot testing before expanding to larger projects.
