@@ -55,19 +55,20 @@ node -p "require('./runs/<run-id>/checkpoint.json').workspace"
 | Capability | Evidence |
 | --- | --- |
 | Plan and dependencies | `checkpoint.json` plan and `backlog.json` tasks with IDs and dependencies |
-| Sequential execution | Ordered `task` events in `events.jsonl`; at most one task `in_progress`/`testing`/`in_review` |
+| Dependency-aware execution | `parallel_wave` events show ready tasks selected together only after dependencies merge; shared paths force a one-task wave |
 | Specialist handoffs | Each task records `assignedRole`, `effectiveAgentId` and a structured `handoff` |
 | Independent QA | Task `qaTestFiles` and `qaSummary`; `qa-integrity` and `test` checks pass before review |
 | Validation and review | Task `checks` and `review` fields; final `validationResults` includes test, build and smoke |
 | Automatic correction | A failed check/review followed by a higher task `attempts` value, if a failure occurs |
 | Replanning | `replan` events and `replans` count, if a task is blocked or exhausts attempts |
 | Git checkpoints | Completed tasks have commit hashes; use `git -C <workspace-from-checkpoint> log --oneline` |
+| Isolated worktrees | `runs/<run-id>/worktrees/` and per-task logs under `tasks/`; `merge_start`/`merge_complete` events |
 | Resume | Same run ID and checkpoint advances after `--resume`; completed tasks are not replayed |
 | Usage and issues | `report.json` includes `elapsedMs`, `agentDurationMs`, `llmRequests`, `tokenConsumption`, `reportedCostUsd`, `retries`, `failures`, task statuses, checks and `unresolvedIssues` |
 
 A successful run reports `status: "approved"`, every task `completed`, passing final test/build/smoke, and no unresolved issues. It creates a generated README and working application in the workspace. If the provider quota or budget interrupts a run, `status: "interrupted"` is an honest partial result. Correction and replanning are conditional paths; a clean live run cannot prove they occurred. The automated regression tests exercise those paths reproducibly.
 
-`agentDurationMs` counts each agent's model calls and tool operations. Docker installation and verification time is included in `elapsedMs` and appears in check events, but is not attributed to an agent.
+`agentDurationMs` counts each agent's model calls and tool operations. Docker installation and verification time is included in `elapsedMs` and appears in check events, but is not attributed to an agent. The free-model launcher permits two independent tasks while limiting model requests to one at a time and pacing attempts. A plan without safe file ownership or shared contracts runs one task at a time.
 
 ## Observed first live attempt
 

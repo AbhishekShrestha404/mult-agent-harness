@@ -1,6 +1,6 @@
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { Check, Message, Plan, Review } from './types.ts';
+import type { Check, Message, Plan, Review, SharedContracts } from './types.ts';
 import type { TaskRecord } from './tasks.ts';
 
 export type Stage = 'planning' | 'approval' | 'development' | 'qa' | 'checks' | 'review' | 'task_schedule' | 'task_replan' | 'complete';
@@ -17,6 +17,10 @@ export type Checkpoint = {
   installedFingerprint?: string;
   qaEnabled?: boolean; modifiedFiles?: string[]; qaWrittenFiles?: string[];
   protectedTests?: Record<string, string>; protectedTestScript?: string;
+  parallelRequested?: boolean;
+  externalDependencies?: { id: string; title: string; handoff?: TaskRecord['handoff'] }[];
+  sharedContracts?: SharedContracts;
+  parallel?: import('./parallel.ts').ParallelState;
 };
 export class CheckpointStore {
   readonly path: string;

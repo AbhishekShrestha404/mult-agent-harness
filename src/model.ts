@@ -1,5 +1,6 @@
 import type { Model, Message, Role, EventSink } from './types.ts';
 import { defaultAgents } from './agents.ts';
+import type { RequestGate } from './concurrency.ts';
 export type RoleConfig = { timeoutMs: number; connectionTimeoutMs: number; firstTokenTimeoutMs: number; maxAttempts: number; maxOutputTokens?: number; reasoningEffort?: string; stream: boolean };
 export type ModelConfig = { baseUrl: string; apiKey: string; models: Record<string, string>; fallbacks: Record<string, string[]>; timeoutMs: number; maxAttempts: number; roles?: Record<string, RoleConfig>; freeOnly?: boolean; minRequestIntervalMs?: number };
 function integer(value: string | undefined, fallback: number, name: string) {
@@ -84,12 +85,16 @@ async function streamBody(response: Response, controller: AbortController, first
 }
 export class CompatibleModel implements Model {
   private beforeAttempt: (() => number | undefined) | undefined;
+  private globalBeforeAttempt: ((role: string) => number | undefined) | undefined;
   private config: ModelConfig; private emit: EventSink; private request: typeof fetch; private delay: (ms: number) => Promise<unknown>;
+  private gate?: RequestGate;
   private lastRequestAt = 0;
-  constructor(config: ModelConfig = modelConfig(), emit: EventSink = () => {}, request: typeof fetch = fetch, delay: (ms: number) => Promise<unknown> = sleep) {
-    this.config = config; this.emit = emit; this.request = request; this.delay = delay;
+  constructor(config: ModelConfig = modelConfig(), emit: EventSink = () => {}, request: typeof fetch = fetch, delay: (ms: number) => Promise<unknown> = sleep,
+    gate?: RequestGate) {
+    this.config = config; this.emit = emit; this.request = request; this.delay = delay; this.gate = gate;
   }
   setBeforeAttempt(hook: () => number | undefined) { this.beforeAttempt = hook; }
+  setGlobalBeforeAttempt(hook: (role: string) => number | undefined) { this.globalBeforeAttempt = hook; }
   async complete(role: Role, messages: Message[]): Promise<string> {
     const config = this.config, settings = config.roles?.[role] || { timeoutMs: config.timeoutMs, connectionTimeoutMs: 30_000, firstTokenTimeoutMs: 90_000, maxAttempts: config.maxAttempts, stream: false };
     const candidates = [config.models[role], ...config.fallbacks[role]];
@@ -97,13 +102,18 @@ export class CompatibleModel implements Model {
     for (let candidate = 0; candidate < candidates.length; candidate++) {
       const model = candidates[candidate]; let optional = true;
       for (let attempt = 1; attempt <= settings.maxAttempts; attempt++) {
-        const interval = config.minRequestIntervalMs || 0;
+        const interval = this.gate ? 0 : config.minRequestIntervalMs || 0;
         const waitMs = Math.max(0, this.lastRequestAt + interval - Date.now());
         if (waitMs) { this.emit({ type: 'model_pacing', role, model, waitMs }); await this.delay(waitMs); }
-        const remainingBudget = this.beforeAttempt?.(); const timeoutMs = Math.min(settings.timeoutMs, remainingBudget ?? Infinity);
+        const release = this.gate ? await this.gate.acquire() : () => {};
+        let remainingBudget: number | undefined;
+        try { remainingBudget = Math.min(this.globalBeforeAttempt?.(role) ?? Infinity, this.beforeAttempt?.() ?? Infinity); }
+        catch (error) { release(); throw error; }
+        const timeoutMs = Math.min(settings.timeoutMs, remainingBudget);
         const started = Date.now(); this.lastRequestAt = started; const controller = new AbortController();
         this.emit({ type: 'model_request', role, model, attempt, timeoutMs, stream: settings.stream });
-        let retryable = false, failure = '', rateDelay = 0;
+        let retryable = false, failure = '', rateDelay = 0, released = false;
+        const giveBack = () => { if (!released) { released = true; release(); } };
         try {
           const payload: Record<string, unknown> = { model, messages, stream: settings.stream };
           if (optional && settings.maxOutputTokens) payload.max_tokens = settings.maxOutputTokens;
@@ -116,6 +126,7 @@ export class CompatibleModel implements Model {
           if (!response.ok) {
             retryable = retryableStatus(response.status); failure = `HTTP ${response.status}`;
             if (response.status === 429 || response.status === 503) rateDelay = retryAfter(response.headers.get('retry-after'));
+            if (rateDelay) this.gate?.defer(rateDelay);
             if (response.status === 400 && optional && (settings.maxOutputTokens || settings.reasoningEffort)) {
               const detail = await response.text();
               if (/max_tokens|reasoning|unsupported|unrecognized/i.test(detail)) {
@@ -139,6 +150,7 @@ export class CompatibleModel implements Model {
             attempt, elapsedMs: Date.now() - started });
           return result;
         } catch (error) {
+          giveBack();
           retryable ||= retryableError(error); failure ||= error instanceof Error ? error.message : String(error);
           const timeout = /timeout/i.test(failure) || (error instanceof Error && error.name === 'TimeoutError');
           consecutiveTimeouts = timeout ? consecutiveTimeouts + 1 : 0;
@@ -157,7 +169,7 @@ export class CompatibleModel implements Model {
             await this.delay(backoffMs);
           } else if (candidate < candidates.length - 1) this.emit({ type: 'model_fallback', role, fromModel: model, toModel: candidates[candidate + 1], reason: failure });
           else throw error;
-        }
+        } finally { giveBack(); }
       }
     }
     throw new Error('Model attempts exhausted.');

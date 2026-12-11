@@ -1,7 +1,7 @@
 import { lstat, readdir, readFile, writeFile, mkdir, realpath } from 'node:fs/promises';
 import { resolve, relative, sep, isAbsolute } from 'node:path';
 
-const ignored = new Set(['node_modules', '.git', 'dist', 'coverage', '.env', '.npmrc', '.ssh']);
+const ignored = new Set(['node_modules', '.git', 'dist', 'coverage', '.env', '.npmrc', '.ssh', '.aws']);
 const blocked = (part: string) => ignored.has(part) || (part.startsWith('.env.') && part !== '.env.example');
 export class Workspace {
   root: string;

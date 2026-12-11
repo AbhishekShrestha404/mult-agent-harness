@@ -1,4 +1,4 @@
-import type { Action, BatchAction, Check, EventSink, Message, Model, Plan, Review, Runner } from './types.ts';
+import type { Action, BatchAction, Check, EventSink, Message, Model, Plan, Review, Runner, SharedContracts } from './types.ts';
 import type { Checkpoint } from './checkpoint.ts';
 import { CheckpointStore } from './checkpoint.ts';
 import { developerPrompt, replanPrompt } from './prompts.ts';
@@ -6,7 +6,7 @@ import { Workspace } from './workspace.ts';
 import { createHash } from 'node:crypto';
 import { readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createBacklog, GitTaskCheckpointer, schedule, taskSpecs } from './tasks.ts';
+import { createBacklog, GitTaskCheckpointer, pathOwned, schedule, taskSpecs } from './tasks.ts';
 import type { TaskRecord, TaskCheckpointer } from './tasks.ts';
 import { AgentRegistry } from './agents.ts';
 import type { AgentDefinition } from './agents.ts';
@@ -37,23 +37,32 @@ function strings(data: unknown): data is string[] { return Array.isArray(data) &
 function planOf(data: Record<string, unknown>, registry: AgentRegistry): Plan {
   if (typeof data.summary !== 'string' || !data.summary.trim() || typeof data.stack !== 'string' || !data.stack.trim() || !Array.isArray(data.tasks) || !data.tasks.length || !strings(data.acceptanceCriteria) || !data.acceptanceCriteria.length) throw new Error('Invalid plan structure.');
   const tasks = strings(data.tasks) ? data.tasks : taskSpecs(data.tasks, registry);
-  return { summary: data.summary, stack: data.stack, tasks, acceptanceCriteria: data.acceptanceCriteria };
+  let contracts: SharedContracts | undefined;
+  if (data.contracts !== undefined) {
+    const value = data.contracts as Record<string, unknown>;
+    if (!value || typeof value !== 'object' || !['api', 'database', 'types', 'directories', 'integration'].every(key => strings(value[key]))) throw new Error('Invalid shared contracts.');
+    contracts = value as SharedContracts;
+  }
+  return { summary: data.summary, stack: data.stack, tasks, acceptanceCriteria: data.acceptanceCriteria, ...(contracts ? { contracts } : {}) };
 }
 function reviewOf(data: Record<string, unknown>): Review {
   if (typeof data.approved !== 'boolean' || !strings(data.feedback)) throw new Error('Invalid review structure.');
   if (!data.approved && !data.feedback.length) throw new Error('Rejected review needs feedback.');
   return { approved: data.approved, feedback: data.feedback };
 }
+export type HarnessLimits = { durationMs?: number; requests?: number; tokens?: number; cost?: number;
+  iterations?: Record<string, number | undefined>; validateFiles?: boolean; maxReplans?: number;
+  requireQA?: boolean; taskOnly?: boolean; allowedWritePaths?: string[]; parallel?: import('./parallel.ts').ParallelExecutor };
 export class Harness {
   private model: Model; private ws: Workspace; private runner: Runner; private emit: EventSink;
   private maxRounds: number; private maxSteps: number; private store?: CheckpointStore; private allowNetwork: boolean;
   private checkpointer: TaskCheckpointer;
   private registry: AgentRegistry;
   private active?: Checkpoint; private baseElapsed = 0; private sessionStart = 0; private hasAttemptHook = false;
-  private limits: { durationMs?: number; requests?: number; tokens?: number; cost?: number; iterations?: Record<string, number | undefined>; validateFiles?: boolean; maxReplans?: number; requireQA?: boolean };
+  private limits: HarnessLimits;
   constructor(model: Model, ws: Workspace, runner: Runner, emit: EventSink = () => {},
     maxRounds = 3, maxSteps = 28, store?: CheckpointStore, allowNetwork = false,
-    limits: { durationMs?: number; requests?: number; tokens?: number; cost?: number; iterations?: Record<string, number | undefined>; validateFiles?: boolean; maxReplans?: number; requireQA?: boolean } = {},
+    limits: HarnessLimits = {},
     checkpointer?: TaskCheckpointer, registry: AgentRegistry = new AgentRegistry()) {
     this.model = model; this.ws = ws; this.runner = runner; this.emit = emit;
     this.maxRounds = maxRounds; this.maxSteps = maxSteps; this.store = store; this.allowNetwork = allowNetwork; this.limits = limits;
@@ -71,6 +80,12 @@ export class Harness {
   }
   private beforeRequest() { this.budget(); this.active!.metrics!.requests++;
     return this.limits.durationMs ? this.limits.durationMs - (this.baseElapsed + Date.now() - this.sessionStart) : undefined;
+  }
+  private beforeParallelRequest(role: string) {
+    const agent = this.registry.get(role);
+    if (agent?.maxTokens && (this.active?.metrics?.agentTokens?.[role] || 0) >= agent.maxTokens) throw new Error(`${role} token budget exhausted; checkpoint saved.`);
+    if (agent?.maxDurationMs && (this.active?.metrics?.agentDurationMs?.[role] || 0) >= agent.maxDurationMs) throw new Error(`${role} duration budget exhausted; checkpoint saved.`);
+    return this.beforeRequest();
   }
   onModelEvent(event: Record<string, unknown>) {
     if (!this.active) return;
@@ -103,7 +118,7 @@ export class Harness {
     const state: Checkpoint = resumed || { version: 1, requirement, workspace: this.ws.root, allowNetwork: this.allowNetwork,
       stage: 'planning', approved: false, round: 1, feedback: [], checks: [], messages:
       [{ role: 'system', content: this.plannerSystemPrompt() }, { role: 'user', content: requirement }], step: 0, planAttempts: 0,
-      qaEnabled: !!this.limits.requireQA };
+      qaEnabled: !!this.limits.requireQA, parallelRequested: !!this.limits.parallel };
     if (state.workspace !== this.ws.root || state.requirement !== requirement) throw new Error('Checkpoint does not match workspace or requirement.');
     state.metrics ||= { requests: 0, tokens: 0, cost: 0, costKnown: false, toolOperations: 0 };
     state.metrics.retries ||= 0; state.metrics.failures ||= 0; state.metrics.fallbacks ||= 0;
@@ -137,9 +152,13 @@ export class Harness {
         state.step = 0; this.emit({ type: 'round', round: state.round }); await this.save(state); continue;
       }
       if (state.stage === 'task_schedule') {
+        if (this.limits.parallel && await this.limits.parallel.runWave(state, {
+          save: () => this.save(state), beforeAttempt: role => this.beforeParallelRequest(role), emit: this.emit,
+        })) { await this.save(state); continue; }
         const next = schedule(state.backlog!);
         if (next) {
           next.status = 'in_progress'; next.attempts++; state.currentTaskId = next.id; state.round = next.attempts;
+          state.startedAt = Date.now();
           state.checks = []; state.summary = undefined; state.review = undefined; state.taskSummary = [];
           const agent = this.registry.resolve(next.assignedRole, next.category || (next.assignedRole === 'reviewer' ? 'review' : this.registry.get(next.assignedRole)!.categories[0]));
           next.effectiveAgentId = agent.id;
@@ -155,6 +174,7 @@ export class Harness {
           await this.save(state); continue;
         }
         if (state.backlog!.every(t => t.status === 'completed')) {
+          if (this.limits.taskOnly) { state.result = this.taskReport(state, 'approved'); state.stage = 'complete'; await this.save(state); continue; }
           state.currentTaskId = undefined; state.stage = 'checks'; state.checks = []; state.round = 1;
           await this.save(state); continue;
         }
@@ -181,7 +201,7 @@ export class Harness {
             const replacement = specs.find(s => s.id === task.id);
             const previous = { id: task.id, title: task.title, description: task.description, dependencies: task.dependencies,
               acceptanceCriteria: task.acceptanceCriteria, assignedRole: task.assignedRole,
-              ...(task.category ? { category: task.category } : {}), priority: task.priority };
+              ...(task.category ? { category: task.category } : {}), ...(task.ownedPaths ? { ownedPaths: task.ownedPaths } : {}), priority: task.priority };
             if (!replacement || JSON.stringify(replacement) !== JSON.stringify(previous)) throw new Error('Replan must preserve completed tasks.');
           }
           state.backlog = specs.map(spec => {
@@ -235,7 +255,7 @@ export class Harness {
           if (!reviewing && !qa && data.action === 'blocked' && state.currentTaskId) {
             const task = this.currentTask(state)!;
             if (typeof data.reason !== 'string' || !data.reason.trim()) throw new Error('Blocked task needs a reason.');
-            task.status = 'blocked'; task.issue = data.reason; state.currentTaskId = undefined; state.stage = 'task_replan';
+            task.status = 'blocked'; task.issue = data.reason; this.finishTaskClock(state, task); state.currentTaskId = undefined; state.stage = 'task_replan';
             state.replanAttempts = 0; state.messages = this.agentMessages(this.replanSystemPrompt(), { requirement: state.requirement, plan: state.plan, backlog: state.backlog, discoveredDependencies: data.dependencies });
             this.emit({ type: 'task', taskId: task.id, status: task.status, issue: task.issue }); await this.save(state); continue;
           }
@@ -299,6 +319,10 @@ export class Harness {
   private plannerSystemPrompt() { return `${this.registry.get('planner')!.systemPrompt}\nAvailable task agents and categories: ${this.agentCatalog()}.`; }
   private replanSystemPrompt() { return `${replanPrompt}\nAvailable task agents and categories: ${this.agentCatalog()}.`; }
   private currentTask(state: Checkpoint): TaskRecord | undefined { return state.backlog?.find(t => t.id === state.currentTaskId); }
+  private finishTaskClock(state: Checkpoint, task: TaskRecord) {
+    if (state.startedAt) task.durationMs = (task.durationMs || 0) + Date.now() - state.startedAt;
+    state.startedAt = undefined;
+  }
   private activeAgent(state: Checkpoint): AgentDefinition {
     const taskAgent = this.currentTask(state)?.effectiveAgentId;
     const id = state.stage === 'review' ?
@@ -308,15 +332,16 @@ export class Harness {
   }
   private qaContext(state: Checkpoint) {
     const task = this.currentTask(state)!;
-    return { project: state.plan?.summary, stack: state.plan?.stack,
+    return { project: state.plan?.summary, stack: state.plan?.stack, contracts: state.sharedContracts || state.plan?.contracts,
       task: { id: task.id, title: task.title, description: task.description, acceptanceCriteria: task.acceptanceCriteria },
-      dependencies: state.backlog!.filter(t => task.dependencies.includes(t.id)).map(t => ({ id: t.id, handoff: t.handoff })),
-      developerHandoff: task.handoff, previousValidation: task.checks, protectedTests: Object.keys(state.protectedTests || {}) };
+      dependencies: state.externalDependencies || state.backlog!.filter(t => task.dependencies.includes(t.id)).map(t => ({ id: t.id, handoff: t.handoff })),
+      developerHandoff: task.handoff, previousValidation: task.checks, protectedTests: Object.keys(state.protectedTests || {}),
+      testDirectory: `test/${task.id}/` };
   }
   private recordHandoff(state: Checkpoint, data: Record<string, unknown>) {
     const task = this.currentTask(state); if (!task) return;
     task.handoff = { taskObjective: `${task.title}: ${task.description}`, projectContext: `${state.plan?.summary} (${state.plan?.stack})`,
-      dependencies: [...task.dependencies], modifiedFiles: [...new Set(state.modifiedFiles || [])],
+      dependencies: state.externalDependencies?.map(dep => dep.id) || [...task.dependencies], modifiedFiles: [...new Set(state.modifiedFiles || [])],
       apiContracts: strings(data.apiContracts) ? data.apiContracts : [],
       databaseContracts: strings(data.databaseContracts) ? data.databaseContracts : [],
       validationResults: [...state.checks], outstandingIssues: strings(data.outstandingIssues) ? data.outstandingIssues : [] };
@@ -339,7 +364,7 @@ export class Harness {
     const task = this.currentTask(state)!; task.qaIssues = issues;
     if (task.handoff) task.handoff.outstandingIssues.push(...issues);
     if (task.attempts >= this.maxRounds) {
-      task.status = 'failed'; task.issue = issues.join('; '); state.currentTaskId = undefined;
+      task.status = 'failed'; task.issue = issues.join('; '); this.finishTaskClock(state, task); state.currentTaskId = undefined;
       state.stage = 'task_replan'; state.replanAttempts = 0;
       state.messages = this.agentMessages(this.replanSystemPrompt(), { requirement: state.requirement, plan: state.plan, backlog: state.backlog });
     } else {
@@ -356,18 +381,22 @@ export class Harness {
     const task = this.currentTask(state);
     return task ? { task: { id: task.id, title: task.title, description: task.description, acceptanceCriteria: task.acceptanceCriteria },
       summary: state.summary, checks: state.checks, handoff: task.handoff, qaSummary: task.qaSummary, qaIssues: task.qaIssues,
-      completedDependencies: state.backlog!.filter(t => task.dependencies.includes(t.id)).map(t => ({ id: t.id, handoff: t.handoff })) } :
+      completedDependencies: state.externalDependencies || state.backlog!.filter(t => task.dependencies.includes(t.id)).map(t => ({ id: t.id, handoff: t.handoff })),
+      contracts: state.sharedContracts || state.plan?.contracts } :
       { requirement: state.requirement, plan: state.plan, summary: state.summary, checks: state.checks, round: state.round };
   }
   private taskReport(state: Checkpoint, status: string) {
-    const tasks = state.backlog!.map(({ id, title, category, assignedRole, effectiveAgentId, status, attempts, checks, review, commit, issue, handoff, qaSummary, qaIssues }) =>
-      ({ id, title, category, assignedRole, effectiveAgentId, status, attempts, checks, review, commit, issue, handoff, qaSummary, qaIssues }));
+    const tasks = state.backlog!.map(({ id, title, category, assignedRole, effectiveAgentId, status, attempts, checks, review, commit, issue, handoff, qaSummary, qaIssues, durationMs }) =>
+      ({ id, title, category, assignedRole, effectiveAgentId, status, attempts, checks, review, commit, issue, handoff, qaSummary, qaIssues, durationMs }));
     return { status, plan: state.plan, tasks, checks: state.checks, review: state.review, metrics: state.metrics,
       elapsedMs: this.baseElapsed + Date.now() - this.sessionStart, agentDurationMs: state.metrics?.agentDurationMs,
       llmRequests: state.metrics?.requests, tokenConsumption: state.metrics?.tokens,
       reportedCostUsd: state.metrics?.costKnown ? state.metrics.cost : null,
       retries: state.metrics?.retries, failures: state.metrics?.failures, fallbacks: state.metrics?.fallbacks,
       validationResults: state.checks.filter(c => ['test', 'build', 'smoke'].includes(c.name)), replans: state.replans || 0,
+      parallel: state.parallel ? { maxActiveTasks: state.parallel.maxActive, maxActiveModelRequests: state.parallel.maxModelsObserved,
+        maxActiveDockerContainers: state.parallel.maxDockerObserved, mergeOverheadMs: state.parallel.mergeOverheadMs,
+        mergeOrder: state.parallel.mergeOrder } : undefined,
       unresolvedIssues: tasks.filter(t => t.status !== 'completed').map(t => `${t.id}: ${t.issue || t.review?.feedback.join('; ') || t.status}`) };
   }
   private async requiredFiles(): Promise<Check> {
@@ -441,9 +470,10 @@ export class Harness {
   }
   private developmentContext(state: Checkpoint) {
     const task = this.currentTask(state);
-    if (task) return { project: state.plan?.summary, stack: state.plan?.stack,
-      task: { id: task.id, title: task.title, description: task.description, category: task.category, acceptanceCriteria: task.acceptanceCriteria },
-      dependencies: state.backlog!.filter(t => task.dependencies.includes(t.id)).map(t => ({ id: t.id, title: t.title, handoff: t.handoff })),
+    if (task) return { project: state.plan?.summary, stack: state.plan?.stack, contracts: state.sharedContracts || state.plan?.contracts,
+      task: { id: task.id, title: task.title, description: task.description, category: task.category, ownedPaths: task.ownedPaths,
+        acceptanceCriteria: task.acceptanceCriteria },
+      dependencies: state.externalDependencies || state.backlog!.filter(t => task.dependencies.includes(t.id)).map(t => ({ id: t.id, title: t.title, handoff: t.handoff })),
       feedback: task.feedback, recentActions: state.taskSummary };
     return { requirement: state.requirement, plan: state.plan, feedback: state.feedback, round: state.round, recentActions: state.taskSummary };
   }
@@ -473,7 +503,7 @@ export class Harness {
       task.review = state.review; task.checks = state.checks;
       this.emit({ type: 'review', taskId: task.id, round: state.round, ...state.review });
       if (state.review!.approved) {
-        task.commit = await this.checkpointer.checkpoint(task); task.status = 'completed'; task.feedback = [];
+        task.commit = await this.checkpointer.checkpoint(task); task.status = 'completed'; task.feedback = []; this.finishTaskClock(state, task);
         state.currentTaskId = undefined; state.stage = 'task_schedule'; state.messages = []; state.step = 0;
         this.emit({ type: 'task', taskId: task.id, status: task.status, commit: task.commit,
           completed: state.backlog!.filter(t => t.status === 'completed').length, total: state.backlog!.length });
@@ -485,7 +515,7 @@ export class Harness {
         state.step = 0; state.summary = undefined; state.review = undefined;
         this.emit({ type: 'task', taskId: task.id, status: task.status, attempt: task.attempts });
       } else {
-        task.status = 'failed'; task.issue = state.review!.feedback.join('; '); state.currentTaskId = undefined;
+        task.status = 'failed'; task.issue = state.review!.feedback.join('; '); this.finishTaskClock(state, task); state.currentTaskId = undefined;
         state.stage = 'task_replan'; state.replanAttempts = 0;
         state.messages = this.agentMessages(this.replanSystemPrompt(), { requirement: state.requirement, plan: state.plan, backlog: state.backlog });
         this.emit({ type: 'task', taskId: task.id, status: task.status, issue: task.issue });
@@ -521,6 +551,7 @@ export class Harness {
       case 'list': return { ok: true, output: await this.ws.list(action.path) };
       case 'read': return { ok: true, output: (await this.ws.read(action.path)).slice(0, 12_000) };
       case 'write': {
+        if (this.limits.allowedWritePaths && action.files.some(f => !pathOwned(f.path, this.limits.allowedWritePaths!))) throw new Error(`Write is outside this task's file ownership: ${action.files.map(f => f.path).join(', ')}.`);
         if (agent.kind === 'qa' && action.files.some(f => !this.testPath(f.path))) throw new Error('QA may write only test files.');
         for (const file of action.files) {
           if (agent.kind === 'qa' && (!/(?:assert\.(?:ok|equal|strictEqual|deepEqual|throws|rejects|match)|expect\(|throw new Error)/.test(file.content) || /assert\.ok\(true\)/.test(file.content)))

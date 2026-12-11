@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node --experimental-strip-types src/cli.ts",
     "test": "node --experimental-strip-types --test test/*.test.ts",
-    "benchmark": "node --experimental-strip-types benchmark/compare.ts"
+    "benchmark": "node --experimental-strip-types benchmark/compare.ts",
+    "benchmark:parallel": "node --experimental-strip-types benchmark/parallel.ts"
   }
 }

@@ -1,7 +1,8 @@
 export type Role = string;
 export type Message = { role: 'system' | 'user' | 'assistant'; content: string };
 import type { TaskSpec } from './tasks.ts';
-export type Plan = { summary: string; stack: string; tasks: string[] | TaskSpec[]; acceptanceCriteria: string[] };
+export type SharedContracts = { api: string[]; database: string[]; types: string[]; directories: string[]; integration: string[] };
+export type Plan = { summary: string; stack: string; tasks: string[] | TaskSpec[]; acceptanceCriteria: string[]; contracts?: SharedContracts };
 export type Check = { name: string; ok: boolean; output: string };
 export type Review = { approved: boolean; feedback: string[] };
 export type Action =
