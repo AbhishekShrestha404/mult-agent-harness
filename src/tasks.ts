@@ -2,12 +2,15 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Check, Review } from './types.ts';
+import { AgentRegistry } from './agents.ts';
 
 export type TaskStatus = 'pending' | 'ready' | 'in_progress' | 'testing' | 'in_review' | 'completed' | 'failed' | 'blocked';
-export type TaskSpec = { id: string; title: string; description: string; dependencies: string[]; acceptanceCriteria: string[]; assignedRole: 'developer' | 'reviewer'; priority: number };
-export type TaskRecord = TaskSpec & { status: TaskStatus; attempts: number; summary?: string; checks: Check[]; review?: Review; feedback: string[]; commit?: string; issue?: string };
+export type TaskSpec = { id: string; title: string; description: string; dependencies: string[]; acceptanceCriteria: string[]; assignedRole: string; category?: string; priority: number };
+export type Handoff = { taskObjective: string; projectContext: string; dependencies: string[]; modifiedFiles: string[];
+  apiContracts: string[]; databaseContracts: string[]; validationResults: Check[]; outstandingIssues: string[] };
+export type TaskRecord = TaskSpec & { status: TaskStatus; attempts: number; summary?: string; checks: Check[]; review?: Review; feedback: string[]; commit?: string; issue?: string; handoff?: Handoff; qaSummary?: string; qaIssues?: string[]; qaTestFiles?: string[]; effectiveAgentId?: string };
 const idPattern = /^[a-zA-Z][a-zA-Z0-9_-]{0,39}$/;
-export function taskSpecs(raw: unknown): TaskSpec[] {
+export function taskSpecs(raw: unknown, registry: AgentRegistry = new AgentRegistry()): TaskSpec[] {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 40) throw new Error('Plan requires 1–40 structured tasks.');
   const seen = new Set<string>();
   const tasks = raw.map((item): TaskSpec => {
@@ -15,9 +18,14 @@ export function taskSpecs(raw: unknown): TaskSpec[] {
       typeof item.title !== 'string' || !item.title.trim() || typeof item.description !== 'string' || !item.description.trim() ||
       !Array.isArray(item.dependencies) || !item.dependencies.every((d: unknown) => typeof d === 'string') ||
       !Array.isArray(item.acceptanceCriteria) || !item.acceptanceCriteria.length || !item.acceptanceCriteria.every((c: unknown) => typeof c === 'string' && !!c.trim()) ||
-      !['developer', 'reviewer'].includes(item.assignedRole) || !Number.isSafeInteger(item.priority) || item.priority < 1 || item.priority > 5) throw new Error('Invalid structured task.');
+      typeof item.assignedRole !== 'string' || !registry.get(item.assignedRole) || registry.get(item.assignedRole)?.kind === 'plan' ||
+      (item.category !== undefined && (typeof item.category !== 'string' || !/^[a-z][a-z0-9_]*$/.test(item.category))) ||
+      !Number.isSafeInteger(item.priority) || item.priority < 1 || item.priority > 5) throw new Error('Invalid structured task.');
+    const category = item.category || (item.assignedRole === 'reviewer' ? 'review' : registry.get(item.assignedRole)!.categories[0]);
+    registry.resolve(item.assignedRole, category);
     seen.add(item.id);
-    return { id: item.id, title: item.title, description: item.description, dependencies: [...item.dependencies], acceptanceCriteria: [...item.acceptanceCriteria], assignedRole: item.assignedRole, priority: item.priority };
+    return { id: item.id, title: item.title, description: item.description, dependencies: [...item.dependencies], acceptanceCriteria: [...item.acceptanceCriteria], assignedRole: item.assignedRole,
+      ...(item.category ? { category: item.category } : {}), priority: item.priority };
   });
   const ids = new Set(tasks.map(t => t.id));
   for (const task of tasks) if (task.dependencies.some(dep => dep === task.id || !ids.has(dep))) throw new Error(`Invalid dependency for ${task.id}.`);

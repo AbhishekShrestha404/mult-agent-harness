@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { Check, Message, Plan, Review } from './types.ts';
 import type { TaskRecord } from './tasks.ts';
 
-export type Stage = 'planning' | 'approval' | 'development' | 'checks' | 'review' | 'task_schedule' | 'task_replan' | 'complete';
+export type Stage = 'planning' | 'approval' | 'development' | 'qa' | 'checks' | 'review' | 'task_schedule' | 'task_replan' | 'complete';
 export type Checkpoint = {
   version: 1; requirement: string; workspace: string; allowNetwork: boolean; stage: Stage;
   plan?: Plan; approved: boolean; round: number; feedback: string[]; checks: Check[];
@@ -11,10 +11,12 @@ export type Checkpoint = {
   result?: Record<string, unknown>;
   taskSummary?: string[]; startedAt?: number; elapsedMs?: number;
   metrics?: { requests: number; tokens: number; cost: number; costKnown: boolean; toolOperations: number;
-    retries?: number; failures?: number; fallbacks?: number; agentDurationMs?: Record<string, number> };
+    retries?: number; failures?: number; fallbacks?: number; agentDurationMs?: Record<string, number>; agentTokens?: Record<string, number> };
   backlog?: TaskRecord[]; currentTaskId?: string; replans?: number;
-  replanAttempts?: number; taskCheckNames?: ('install' | 'test')[];
+  replanAttempts?: number; taskCheckNames?: ('qa-integrity' | 'install' | 'test')[];
   installedFingerprint?: string;
+  qaEnabled?: boolean; modifiedFiles?: string[]; qaWrittenFiles?: string[];
+  protectedTests?: Record<string, string>; protectedTestScript?: string;
 };
 export class CheckpointStore {
   readonly path: string;

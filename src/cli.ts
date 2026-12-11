@@ -9,6 +9,7 @@ import { Workspace } from './workspace.ts';
 import { DockerRunner } from './runner.ts';
 import { Harness } from './harness.ts';
 import { CheckpointStore } from './checkpoint.ts';
+import { AgentRegistry } from './agents.ts';
 
 async function main() {
   const { values } = parseArgs({ options: {
@@ -20,6 +21,7 @@ async function main() {
     process.exitCode = values.help ? 0 : 2; return;
   }
   const config = modelConfig();
+  const registry = new AgentRegistry(undefined, config);
   if (process.getuid?.() === 0) throw new Error('Run the harness as a regular non-root user.');
   if (spawnSync('docker', ['info'], { stdio: 'ignore' }).status !== 0) throw new Error('A running Docker engine is required.');
   if (spawnSync('docker', ['image', 'inspect', 'node:22-bookworm'], { stdio: 'ignore' }).status !== 0) throw new Error('Run docker pull node:22-bookworm first.');
@@ -52,11 +54,10 @@ async function main() {
     if (!Number.isFinite(n) || n <= 0 || (name !== 'HARNESS_MAX_COST_USD' && !Number.isSafeInteger(n))) throw new Error(`${name} must be a positive ${name === 'HARNESS_MAX_COST_USD' ? 'number' : 'integer'}.`);
     return n; };
   const globalIterations = limit('HARNESS_MAX_AGENT_ITERATIONS');
+  const iterations = Object.fromEntries(registry.ids().map(id => [id, limit(`${id.toUpperCase()}_MAX_ITERATIONS`) || globalIterations]));
   const limits = { durationMs: (limit('HARNESS_MAX_DURATION_SECONDS') || 0) * 1000 || undefined,
     requests: limit('HARNESS_MAX_LLM_REQUESTS'), tokens: limit('HARNESS_MAX_TOKENS'), cost: limit('HARNESS_MAX_COST_USD'),
-    iterations: { planner: limit('PLANNER_MAX_ITERATIONS') || globalIterations, developer: limit('DEVELOPER_MAX_ITERATIONS') || globalIterations,
-      reviewer: limit('REVIEWER_MAX_ITERATIONS') || globalIterations }, validateFiles: true,
-    maxReplans: limit('TASK_MAX_REPLANS') ?? 2 };
+    iterations, validateFiles: true, requireQA: true, maxReplans: limit('TASK_MAX_REPLANS') ?? 2 };
   let harness: Harness;
   let current = { role: 'harness', model: '', operation: 'starting', started: Date.now() };
   const observed = (event: Record<string, unknown>) => {
@@ -64,7 +65,7 @@ async function main() {
     if (event.type === 'model_request') current = { role: String(event.role), model: String(event.model), operation: 'model request', started: Date.now() };
     if (event.type === 'progress' && event.operation !== 'model') current = { role: String(event.role), model: '', operation: String(event.operation), started: Date.now() };
   };
-  harness = new Harness(new CompatibleModel(config, observed), ws, new DockerRunner(ws.root, allowNetwork), observed, limit('TASK_MAX_ATTEMPTS') || 3, 28, store, allowNetwork, limits);
+  harness = new Harness(new CompatibleModel(config, observed), ws, new DockerRunner(ws.root, allowNetwork), observed, limit('TASK_MAX_ATTEMPTS') || 3, 28, store, allowNetwork, limits, undefined, registry);
   const heartbeat = setInterval(() => console.log(`[active] ${current.role} ${current.model} ${current.operation}; ${Math.round((Date.now() - current.started) / 1000)}s elapsed`), 15_000);
   let result: Record<string, unknown>;
   try { result = await harness.run(checkpoint?.requirement || values.task!, async plan => {

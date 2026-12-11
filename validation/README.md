@@ -7,7 +7,7 @@ This run leaves application implementation to the harness. The input is [restaur
 - Node.js 22.13+, Git, a running Docker engine, and the `node:22-bookworm` image.
 - `.env` containing `LLM_API_KEY` for OpenRouter. The launcher overrides model settings, so other model entries in `.env` are ignored.
 - Free space for a new generated workspace. Each start command creates a uniquely named directory under `workspaces/`. Preserve `runs/` and `workspaces/` to resume.
-- Available free-model requests. OpenRouter's free variants are rate limited; the default run budget is 45 HTTP attempts, including retries.
+- Available free-model requests. OpenRouter's free variants are rate limited; the default run budget is 90 HTTP attempts, including retries and independent QA/review calls.
 
 From the repository root, check the configuration without exposing the key:
 
@@ -56,6 +56,8 @@ node -p "require('./runs/<run-id>/checkpoint.json').workspace"
 | --- | --- |
 | Plan and dependencies | `checkpoint.json` plan and `backlog.json` tasks with IDs and dependencies |
 | Sequential execution | Ordered `task` events in `events.jsonl`; at most one task `in_progress`/`testing`/`in_review` |
+| Specialist handoffs | Each task records `assignedRole`, `effectiveAgentId` and a structured `handoff` |
+| Independent QA | Task `qaTestFiles` and `qaSummary`; `qa-integrity` and `test` checks pass before review |
 | Validation and review | Task `checks` and `review` fields; final `validationResults` includes test, build and smoke |
 | Automatic correction | A failed check/review followed by a higher task `attempts` value, if a failure occurs |
 | Replanning | `replan` events and `replans` count, if a task is blocked or exhausts attempts |
@@ -69,4 +71,4 @@ A successful run reports `status: "approved"`, every task `completed`, passing f
 
 ## Observed first live attempt
 
-Run `766b9941-b850-4a4b-956a-24fafaf41750` created a 10-task backlog and reached T1's second review. Docker installation succeeded; its first task test failed because the generated scaffold declared a test directory before files existed. The model then fixed the test, and task test passed. OpenRouter returned HTTP 429 during review; the harness retried and used the configured free fallback. The 45-request budget stopped the run before a task completed. Its partial report records 313,874 ms, 45 requests, 143,708 tokens, $0 reported cost, 5 retries and 10 model failures. This does not establish full application success. The validation PRD now requests four or five tasks, the harness defers task tests until test files exist, and the launcher paces free-model requests.
+Run `766b9941-b850-4a4b-956a-24fafaf41750` used the earlier MVP 4 workflow. It created a 10-task backlog and reached T1's second review. Docker installation succeeded; its first task test failed because the generated scaffold declared a test directory before files existed. The model then fixed the test, and task test passed. OpenRouter returned HTTP 429 during review; the harness retried and used the configured free fallback. The 45-request budget stopped the run before a task completed. Its partial report records 313,874 ms, 45 requests, 143,708 tokens, $0 reported cost, 5 retries and 10 model failures. This does not establish full application success. The validation PRD now requests four or five tasks, and the launcher has a larger budget for the specialist QA/review workflow. A complete MVP 5 live run remains to be measured.

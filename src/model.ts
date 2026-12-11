@@ -1,7 +1,7 @@
 import type { Model, Message, Role, EventSink } from './types.ts';
+import { defaultAgents } from './agents.ts';
 export type RoleConfig = { timeoutMs: number; connectionTimeoutMs: number; firstTokenTimeoutMs: number; maxAttempts: number; maxOutputTokens?: number; reasoningEffort?: string; stream: boolean };
-export type ModelConfig = { baseUrl: string; apiKey: string; models: Record<Role, string>; fallbacks: Record<Role, string[]>; timeoutMs: number; maxAttempts: number; roles?: Record<Role, RoleConfig>; freeOnly?: boolean; minRequestIntervalMs?: number };
-const roles: Role[] = ['planner', 'developer', 'reviewer'];
+export type ModelConfig = { baseUrl: string; apiKey: string; models: Record<string, string>; fallbacks: Record<string, string[]>; timeoutMs: number; maxAttempts: number; roles?: Record<string, RoleConfig>; freeOnly?: boolean; minRequestIntervalMs?: number };
 function integer(value: string | undefined, fallback: number, name: string) {
   if (value === undefined || value === '') return fallback;
   const n = Number(value); if (!Number.isSafeInteger(n) || n < 1) throw new Error(`${name} must be a positive integer.`); return n;
@@ -11,17 +11,22 @@ function effort(value: string | undefined) {
   if (!['none', 'minimal', 'low', 'medium', 'high'].includes(value)) throw new Error('Reasoning effort must be none, minimal, low, medium or high.');
   return value;
 }
-export function modelConfig(env: NodeJS.ProcessEnv = process.env): ModelConfig {
+export function modelConfig(env: NodeJS.ProcessEnv = process.env, agentIds: string[] = defaultAgents.map(a => a.id)): ModelConfig {
   const baseUrl = env.LLM_BASE_URL?.replace(/\/+$/, ''); const apiKey = env.LLM_API_KEY;
   if (!baseUrl || !apiKey) throw new Error('Set LLM_BASE_URL and LLM_API_KEY.');
   const endpoint = new URL(`${baseUrl}/chat/completions`);
   if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))) throw new Error('Use HTTPS for remote model endpoints.');
-  const models = {} as Record<Role, string>, fallbacks = {} as Record<Role, string[]>, settings = {} as Record<Role, RoleConfig>;
-  for (const role of roles) {
+  const models = {} as Record<string, string>, fallbacks = {} as Record<string, string[]>, settings = {} as Record<string, RoleConfig>;
+  for (const role of agentIds) {
     const prefix = role.toUpperCase();
-    models[role] = env[`${prefix}_MODEL`] || env.LLM_MODEL || '';
+    const kind = defaultAgents.find(a => a.id === role)?.kind;
+    const legacyModel = kind === 'implement' ? env.DEVELOPER_MODEL : kind === 'review' ? env.REVIEWER_MODEL :
+      kind === 'qa' ? env.REVIEWER_MODEL || env.DEVELOPER_MODEL : undefined;
+    models[role] = env[`${prefix}_MODEL`] || legacyModel || env.LLM_MODEL || '';
     if (!models[role]) throw new Error(`Set ${prefix}_MODEL or LLM_MODEL.`);
-    fallbacks[role] = (env[`${prefix}_FALLBACK_MODELS`] || '').split(',').map(v => v.trim()).filter(Boolean);
+    const legacyFallbacks = kind === 'implement' ? env.DEVELOPER_FALLBACK_MODELS :
+      kind === 'review' || kind === 'qa' ? env.REVIEWER_FALLBACK_MODELS : undefined;
+    fallbacks[role] = (env[`${prefix}_FALLBACK_MODELS`] ?? legacyFallbacks ?? '').split(',').map(v => v.trim()).filter(Boolean);
     const seconds = (suffix: string, global: string, fallback: number) => integer(env[`${prefix}_${suffix}`] || env[global], fallback, `${prefix}_${suffix}`) * 1000;
     settings[role] = {
       timeoutMs: seconds('TIMEOUT_SECONDS', 'LLM_TIMEOUT_SECONDS', 300),
@@ -36,7 +41,8 @@ export function modelConfig(env: NodeJS.ProcessEnv = process.env): ModelConfig {
   const freeOnly = env.LLM_FREE_ONLY === 'true';
   if (freeOnly) {
     if (endpoint.hostname !== 'openrouter.ai') throw new Error('LLM_FREE_ONLY requires the OpenRouter endpoint.');
-    for (const role of roles) for (const model of [models[role], ...fallbacks[role]]) {
+    for (const role of [...new Set(['planner', 'developer', 'reviewer', ...agentIds])].filter(id => agentIds.includes(id)))
+      for (const model of [models[role], ...fallbacks[role]]) {
       if (!model.endsWith(':free')) throw new Error(`LLM_FREE_ONLY rejects non-free ${role} model: ${model}.`);
     }
   }
